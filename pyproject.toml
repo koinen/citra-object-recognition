@@ -1,7 +1,29 @@
 [project]
 name = "citra4"
 version = "0.1.0"
-description = "Add your description here"
+description = "Classical and YOLO recognition of gestures and playing cards"
 readme = "README.md"
 requires-python = ">=3.13"
-dependencies = []
+dependencies = [
+    "joblib",
+    "matplotlib",
+    "numpy",
+    "opencv-python",
+    "pyyaml",
+    "scikit-image",
+    "scikit-learn",
+]
+
+[project.scripts]
+citra4-eval = "citra4.evaluate:main"
+citra4-train = "citra4.train:main"
+
+[dependency-groups]
+dev = ["pytest"]
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
