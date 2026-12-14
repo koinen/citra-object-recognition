@@ -1,4 +1,4 @@
-"""Read Class labels from the official rock-paper-scissors dataset."""
+"""Read Class labels from the official gesture and playing card datasets."""
 
 import os
 from dataclasses import dataclass
@@ -7,8 +7,10 @@ from typing import Literal
 
 import yaml
 
-RpsSplitName = Literal["train", "valid"]
+SplitName = Literal["train", "valid"]
+RpsSplitName = SplitName
 _RPS_IMAGES_PER_CLASS = {"train": 161, "valid": 46}
+_CARDS_IMAGES_PER_CLASS = {"train": 70, "valid": 20}
 _IMAGE_EXTENSIONS = {".jpeg", ".jpg", ".png"}
 
 
@@ -19,68 +21,82 @@ class LabeledImage:
 
 
 @dataclass(frozen=True)
-class RpsSplit:
+class LabeledSplit:
     classes: tuple[str, ...]
     images: tuple[LabeledImage, ...]
+
+
+RpsSplit = LabeledSplit
 
 
 def read_rps_split(split: RpsSplitName, root: Path | None = None) -> RpsSplit:
     """Load one official split and check that all Classes are present in full."""
     if split not in _RPS_IMAGES_PER_CLASS:
         raise ValueError(f"Unsupported gesture split {split!r}. Use train or valid.")
+    dataset_path = _dataset_directory(root, "rock-paper-scissors", "Gesture")
+    return _read_split(dataset_path / split, 3, _RPS_IMAGES_PER_CLASS[split])
 
-    if root is None:
-        root = Path(os.environ.get("CITRA4_DATA") or "data")
-    dataset_path = _rps_directory(root)
-    classes = _read_classes(dataset_path / "data.yaml")
-    images = _read_images(dataset_path / split, classes)
 
-    expected = _RPS_IMAGES_PER_CLASS[split]
+def read_cards_split(split: SplitName, root: Path | None = None) -> LabeledSplit:
+    """Load one official playing card split with its full set of 52 Classes."""
+    if split not in _CARDS_IMAGES_PER_CLASS:
+        raise ValueError(f"Unsupported playing card split {split!r}. Use train or valid.")
+    dataset_path = _dataset_directory(root, "playing-cards", "Playing card")
+    return _read_split(dataset_path / split, 52, _CARDS_IMAGES_PER_CLASS[split])
+
+
+def _read_split(split_dir: Path, class_count: int, images_per_class: int) -> LabeledSplit:
+    classes = _read_classes(split_dir.parent / "data.yaml", class_count)
+    images = _read_images(split_dir, classes)
     counts = dict.fromkeys(classes, 0)
     for image in images:
         counts[image.true_class] += 1
-    if any(count != expected for count in counts.values()):
-        raise ValueError(
-            f"{dataset_path / split}: expected {expected} images per Class, found {counts}"
-        )
-    return RpsSplit(classes, images)
+    if any(count != images_per_class for count in counts.values()):
+        raise ValueError(f"{split_dir}: expected {images_per_class} images per Class, found {counts}")
+    return LabeledSplit(classes, images)
 
 
-def _rps_directory(root: Path) -> Path:
+def _dataset_directory(root: Path | None, folder: str, description: str) -> Path:
+    if root is None:
+        root = Path(os.environ.get("CITRA4_DATA") or "data")
     if (root / "data.yaml").is_file():
         return root
 
-    direct = root / "rock-paper-scissors" / "data.yaml"
+    direct = root / folder / "data.yaml"
     if direct.is_file():
         return direct.parent
 
-    wrapped = sorted(root.glob("*/rock-paper-scissors/data.yaml"))
+    wrapped = sorted(root.glob(f"*/{folder}/data.yaml"))
     if len(wrapped) == 1:
         return wrapped[0].parent
     if wrapped:
-        raise ValueError(f"Multiple gesture datasets under {root}. Set CITRA4_DATA to one.")
+        raise ValueError(
+            f"Multiple {description.lower()} datasets under {root}. Set CITRA4_DATA to one."
+        )
     raise FileNotFoundError(
-        f"Gesture data.yaml was not found under {root}. Unpack the official archive "
+        f"{description} data.yaml was not found under {root}. Unpack the official archive "
         "into data/ or set CITRA4_DATA."
     )
 
 
-def _read_classes(path: Path) -> tuple[str, ...]:
+def _read_classes(path: Path, class_count: int) -> tuple[str, ...]:
     try:
         config = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
     except yaml.YAMLError as error:
         raise ValueError(f"{path}: invalid YAML") from error
 
     names = config.get("names") if isinstance(config, dict) else None
-    if isinstance(names, dict) and names.keys() == {0, 1, 2}:
-        names = [names[class_id] for class_id in range(3)]
+    if isinstance(names, dict) and names.keys() == set(range(class_count)):
+        names = [names[class_id] for class_id in range(class_count)]
     if (
         not isinstance(names, list)
-        or len(names) != 3
+        or len(names) != class_count
         or any(not isinstance(name, str) or not name.strip() for name in names)
-        or len(set(names)) != 3
+        or len(set(names)) != class_count
     ):
-        raise ValueError(f"{path}: expected three distinct Class names with IDs 0, 1, and 2")
+        raise ValueError(
+            f"{path}: expected {class_count} distinct Class names with IDs 0 to {class_count - 1}"
+        )
     return tuple(names)
 
 

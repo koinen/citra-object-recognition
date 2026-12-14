@@ -1,4 +1,4 @@
-"""Evaluate image-only recognition on the official gesture validation split."""
+"""Evaluate image-only recognition on the official validation splits."""
 
 import argparse
 import csv
@@ -14,8 +14,9 @@ from matplotlib.figure import Figure
 from numpy.typing import NDArray
 from sklearn.metrics import accuracy_score, confusion_matrix, f1_score
 
+from citra4.cards.classic import CardsClassicRecognizer
 from citra4.core import Recognition, Recognizer, read_image
-from citra4.dataset import RpsSplit, read_rps_split
+from citra4.dataset import LabeledSplit, read_cards_split, read_rps_split
 from citra4.rps.classic import RpsClassicRecognizer
 
 
@@ -42,7 +43,7 @@ class Metrics:
     timed_images: int
 
 
-def _predict_split(split: RpsSplit, recognizer: Recognizer) -> list[Prediction]:
+def _predict_split(split: LabeledSplit, recognizer: Recognizer) -> list[Prediction]:
     predictions = []
     for sample in split.images:
         image = read_image(sample.path)
@@ -95,14 +96,18 @@ def summarize_predictions(
     return metrics, counts[:-1]
 
 
-def _save_confusion_matrix(path: Path, classes: tuple[str, ...], counts: NDArray[np.intp]) -> None:
-    figure = Figure(figsize=(6, 4), layout="constrained")
+def _save_confusion_matrix(
+    path: Path, classes: tuple[str, ...], counts: NDArray[np.intp], title: str
+) -> None:
+    class_span = 0.27 * len(classes)
+    many_classes = len(classes) > 10
+    figure = Figure(figsize=(max(6, class_span), max(4, class_span)), layout="constrained")
     axes = figure.subplots()
     maximum = max(1, int(counts.max()))
     image = axes.imshow(counts, cmap="Blues", vmin=0, vmax=maximum)
     figure.colorbar(image, ax=axes, label="Images")
     axes.set(
-        title="Rock-paper-scissors validation",
+        title=title,
         xlabel="Predicted Class",
         ylabel="True Class",
         xticks=range(len(classes) + 1),
@@ -110,8 +115,12 @@ def _save_confusion_matrix(path: Path, classes: tuple[str, ...], counts: NDArray
         yticks=range(len(classes)),
         yticklabels=classes,
     )
+    if many_classes:
+        axes.tick_params(axis="x", labelrotation=90)
     for row, column in np.ndindex(counts.shape):
         count = counts[row, column]
+        if many_classes and count == 0:
+            continue
         color = "white" if count > maximum / 2 else "black"
         axes.text(column, row, str(count), ha="center", va="center", color=color)
     figure.savefig(path, dpi=160)
@@ -123,6 +132,7 @@ def _write_results(
     metrics: Metrics,
     classes: tuple[str, ...],
     counts: NDArray[np.intp],
+    title: str,
 ) -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent) as directory:
@@ -137,7 +147,7 @@ def _write_results(
         (staging / "metrics.json").write_text(
             json.dumps(asdict(metrics), indent=2, allow_nan=False) + "\n", encoding="utf-8"
         )
-        _save_confusion_matrix(staging / "confusion.png", classes, counts)
+        _save_confusion_matrix(staging / "confusion.png", classes, counts, title)
 
         output.mkdir(exist_ok=True)
         for artifact in staging.iterdir():
@@ -146,22 +156,29 @@ def _write_results(
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Evaluate a Citra4 Recognizer")
-    parser.add_argument("--problem", choices=["rps"], required=True)
+    parser.add_argument("--problem", choices=["rps", "cards"], required=True)
     parser.add_argument("--method", choices=["classic"], required=True)
     parser.add_argument("--split", choices=["valid"], required=True)
     args = parser.parse_args(argv)
 
     output = Path("results") / args.problem / args.method / args.split
     try:
-        split = read_rps_split(args.split)
-        recognizer = RpsClassicRecognizer.load()
+        recognizer: CardsClassicRecognizer | RpsClassicRecognizer
+        if args.problem == "cards":
+            split = read_cards_split(args.split)
+            recognizer = CardsClassicRecognizer.load()
+            title = "Playing cards validation"
+        else:
+            split = read_rps_split(args.split)
+            recognizer = RpsClassicRecognizer.load()
+            title = "Rock-paper-scissors validation"
         if set(recognizer.classes) != set(split.classes):
             raise ValueError(
                 "The model Classes do not match data.yaml. Train on this dataset first."
             )
         predictions = _predict_split(split, recognizer)
         metrics, counts = summarize_predictions(predictions, split.classes)
-        _write_results(output, predictions, metrics, split.classes, counts)
+        _write_results(output, predictions, metrics, split.classes, counts, title)
     except (OSError, ValueError) as error:
         parser.exit(1, f"{parser.prog}: {error}\n")
 
