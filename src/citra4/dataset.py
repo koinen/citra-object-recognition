@@ -7,10 +7,15 @@ from typing import Literal
 
 import yaml
 
-SplitName = Literal["train", "valid"]
+SplitName = Literal["train", "valid", "test"]
 RpsSplitName = SplitName
-_RPS_IMAGES_PER_CLASS = {"train": 161, "valid": 46}
-_CARDS_IMAGES_PER_CLASS = {"train": 70, "valid": 20}
+Problem = Literal["rps", "cards"]
+_DATASETS = {
+    "rps": ("rock-paper-scissors", "Gesture", 3),
+    "cards": ("playing-cards", "Playing card", 52),
+}
+_RPS_IMAGES_PER_CLASS = {"train": 161, "valid": 46, "test": 23}
+_CARDS_IMAGES_PER_CLASS = {"train": 70, "valid": 20, "test": 10}
 _IMAGE_EXTENSIONS = {".jpeg", ".jpg", ".png"}
 
 
@@ -32,21 +37,27 @@ RpsSplit = LabeledSplit
 def read_rps_split(split: RpsSplitName, root: Path | None = None) -> RpsSplit:
     """Load one official split and check that all Classes are present in full."""
     if split not in _RPS_IMAGES_PER_CLASS:
-        raise ValueError(f"Unsupported gesture split {split!r}. Use train or valid.")
-    dataset_path = _dataset_directory(root, "rock-paper-scissors", "Gesture")
-    return _read_split(dataset_path / split, 3, _RPS_IMAGES_PER_CLASS[split])
+        raise ValueError(f"Unsupported gesture split {split!r}. Use train, valid, or test.")
+    data_yaml, classes = read_dataset_config("rps", root)
+    return _read_split(data_yaml.parent / split, classes, _RPS_IMAGES_PER_CLASS[split])
 
 
 def read_cards_split(split: SplitName, root: Path | None = None) -> LabeledSplit:
     """Load one official playing card split with its full set of 52 Classes."""
     if split not in _CARDS_IMAGES_PER_CLASS:
-        raise ValueError(f"Unsupported playing card split {split!r}. Use train or valid.")
-    dataset_path = _dataset_directory(root, "playing-cards", "Playing card")
-    return _read_split(dataset_path / split, 52, _CARDS_IMAGES_PER_CLASS[split])
+        raise ValueError(f"Unsupported playing card split {split!r}. Use train, valid, or test.")
+    data_yaml, classes = read_dataset_config("cards", root)
+    return _read_split(data_yaml.parent / split, classes, _CARDS_IMAGES_PER_CLASS[split])
 
 
-def _read_split(split_dir: Path, class_count: int, images_per_class: int) -> LabeledSplit:
-    classes = _read_classes(split_dir.parent / "data.yaml", class_count)
+def read_dataset_config(problem: Problem, root: Path | None = None) -> tuple[Path, tuple[str, ...]]:
+    """Locate the official dataset YAML and validate its ordered Class names."""
+    folder, description, class_count = _DATASETS[problem]
+    data_yaml = _dataset_directory(root, folder, description) / "data.yaml"
+    return data_yaml, _read_classes(data_yaml, class_count)
+
+
+def _read_split(split_dir: Path, classes: tuple[str, ...], images_per_class: int) -> LabeledSplit:
     images = _read_images(split_dir, classes)
     counts = dict.fromkeys(classes, 0)
     for image in images:

@@ -1,4 +1,4 @@
-"""Evaluate image-only recognition on the official validation splits."""
+"""Evaluate recognition on the official validation or test split."""
 
 import argparse
 import csv
@@ -16,8 +16,11 @@ from sklearn.metrics import accuracy_score, confusion_matrix, f1_score
 
 from citra4.cards.classic import CardsClassicRecognizer
 from citra4.core import Recognition, Recognizer, read_image
-from citra4.dataset import LabeledSplit, read_cards_split, read_rps_split
+from citra4.dataset import LabeledSplit, read_cards_split, read_dataset_config, read_rps_split
 from citra4.rps.classic import RpsClassicRecognizer
+from citra4.yolo.config import checkpoint_path
+from citra4.yolo.evaluate import detection_metrics
+from citra4.yolo.recognizer import YoloRecognizer
 
 
 @dataclass(frozen=True)
@@ -27,6 +30,7 @@ class Prediction:
     pred_class: str | None
     confidence: float | None
     time_ms: float | None
+    box: tuple[int, int, int, int] | None = None
 
     @property
     def correct(self) -> bool:
@@ -45,11 +49,15 @@ class Metrics:
 
 def _predict_split(split: LabeledSplit, recognizer: Recognizer) -> list[Prediction]:
     predictions = []
+    warmed_up = False
     for sample in split.images:
         image = read_image(sample.path)
         recognition = Recognition()
         time_ms = None
         if image is not None:
+            if not warmed_up:
+                recognizer.recognize(image, with_steps=False)
+                warmed_up = True
             start = perf_counter_ns()
             recognition = recognizer.recognize(image, with_steps=False)
             time_ms = (perf_counter_ns() - start) / 1_000_000
@@ -65,6 +73,7 @@ def _predict_split(split: LabeledSplit, recognizer: Recognizer) -> list[Predicti
                 recognition.class_name,
                 recognition.confidence,
                 time_ms,
+                recognition.box,
             )
         )
     return predictions
@@ -133,19 +142,23 @@ def _write_results(
     classes: tuple[str, ...],
     counts: NDArray[np.intp],
     title: str,
+    yolo_metrics: dict[str, float | str] | None = None,
 ) -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent) as directory:
         staging = Path(directory)
         columns = ["image", "true_class", "pred_class", "confidence", "time_ms", "correct"]
+        if yolo_metrics is not None:
+            columns.append("box")
         with (staging / "predictions.csv").open("w", encoding="utf-8", newline="") as file:
-            writer = csv.DictWriter(file, fieldnames=columns)
+            writer = csv.DictWriter(file, fieldnames=columns, extrasaction="ignore")
             writer.writeheader()
             for prediction in predictions:
                 writer.writerow({**asdict(prediction), "correct": prediction.correct})
 
+        report = {**asdict(metrics), **(yolo_metrics or {})}
         (staging / "metrics.json").write_text(
-            json.dumps(asdict(metrics), indent=2, allow_nan=False) + "\n", encoding="utf-8"
+            json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8"
         )
         _save_confusion_matrix(staging / "confusion.png", classes, counts, title)
 
@@ -157,28 +170,68 @@ def _write_results(
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Evaluate a Citra4 Recognizer")
     parser.add_argument("--problem", choices=["rps", "cards"], required=True)
-    parser.add_argument("--method", choices=["classic"], required=True)
-    parser.add_argument("--split", choices=["valid"], required=True)
+    parser.add_argument("--method", choices=["classic", "yolo"], required=True)
+    parser.add_argument("--split", choices=["valid", "test"], required=True)
+    parser.add_argument(
+        "--confidence-threshold",
+        type=float,
+        help="YOLO classification threshold (validation default: 0.25; required on test)",
+    )
+    parser.add_argument("--device", default="cpu", help="YOLO device (default: cpu)")
     args = parser.parse_args(argv)
+
+    threshold = args.confidence_threshold
+    if threshold is None:
+        if args.method == "yolo" and args.split == "test":
+            parser.error(
+                "YOLO test evaluation requires --confidence-threshold selected on validation"
+            )
+        threshold = 0.25
 
     output = Path("results") / args.problem / args.method / args.split
     try:
-        recognizer: CardsClassicRecognizer | RpsClassicRecognizer
         if args.problem == "cards":
             split = read_cards_split(args.split)
-            recognizer = CardsClassicRecognizer.load()
-            title = "Playing cards validation"
+            problem_name = "Playing cards"
         else:
             split = read_rps_split(args.split)
-            recognizer = RpsClassicRecognizer.load()
-            title = "Rock-paper-scissors validation"
-        if set(recognizer.classes) != set(split.classes):
+            problem_name = "Rock-paper-scissors"
+
+        recognizer: CardsClassicRecognizer | RpsClassicRecognizer | YoloRecognizer
+        if args.method == "yolo":
+            recognizer = YoloRecognizer.load(
+                checkpoint_path(args.problem), confidence_threshold=threshold, device=args.device
+            )
+            classes_match = recognizer.classes == split.classes
+        else:
+            if args.problem == "cards":
+                recognizer = CardsClassicRecognizer.load()
+            else:
+                recognizer = RpsClassicRecognizer.load()
+            classes_match = set(recognizer.classes) == set(split.classes)
+        if not classes_match:
             raise ValueError(
                 "The model Classes do not match data.yaml. Train on this dataset first."
             )
         predictions = _predict_split(split, recognizer)
         metrics, counts = summarize_predictions(predictions, split.classes)
-        _write_results(output, predictions, metrics, split.classes, counts, title)
+        yolo_metrics = None
+        if args.method == "yolo":
+            data_yaml, _ = read_dataset_config(args.problem)
+            yolo_metrics = {
+                **detection_metrics(
+                    checkpoint_path(args.problem),
+                    data_yaml.parent,
+                    split,
+                    args.split,
+                    device=args.device,
+                ),
+                "confidence_threshold": threshold,
+                "device": args.device,
+            }
+        split_label = "validation" if args.split == "valid" else "test"
+        title = f"{problem_name} {split_label}"
+        _write_results(output, predictions, metrics, split.classes, counts, title, yolo_metrics)
     except (OSError, ValueError) as error:
         parser.exit(1, f"{parser.prog}: {error}\n")
 
